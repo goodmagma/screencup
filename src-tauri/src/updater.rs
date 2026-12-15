@@ -48,7 +48,7 @@ async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
     Ok(update.map(|u| UpdateInfo { version: u.version, notes: u.body }))
 }
 
-/// Tells the gallery (`update-available`) and puts a blue dot on the tray icon, with the new
+/// Tells the gallery (`update-available`) and puts a blue badge with an exclamation mark on the tray icon, with the new
 /// version in its tooltip. Nothing resets it: installing restarts the app.
 fn mark_available(app: &AppHandle, info: &UpdateInfo) {
     let _ = app.emit("update-available", info);
@@ -59,40 +59,65 @@ fn mark_available(app: &AppHandle, info: &UpdateInfo) {
     }
 }
 
-/// The tray icon with a blue dot in the bottom-right corner, ringed in white so it stands out
-/// on dark and light taskbars alike.
+/// The tray icon with a blue badge holding a white exclamation mark in the bottom-right corner,
+/// ringed in white so it stands out on dark and light taskbars alike.
 fn badged_icon() -> tauri::image::Image<'static> {
     let icon = crate::small_icon();
     let (w, h) = (icon.width(), icon.height());
     let mut rgba = icon.rgba().to_vec();
     let size = w.min(h) as f32;
-    let r = size * 0.24;
-    let ring = size * 0.06;
+    let r = size * 0.20;
+    let ring = size * 0.05;
     let (cx, cy) = (w as f32 - r - ring, h as f32 - r - ring);
+    // The exclamation mark: a bar with round ends, and a dot under it.
+    let bar = r * 0.34;
+    let (bar_top, bar_bottom) = (cy - r * 0.62 + bar / 2.0, cy + r * 0.18 - bar / 2.0);
+    let dot_r = bar * 0.6;
+    let dot_y = cy + r * 0.34 + dot_r;
+    const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
+    const BLUE: [f32; 3] = [30.0, 136.0, 229.0];
+    // Color of the badge at a point, or `None` outside it.
+    let sample = |x: f32, y: f32| -> Option<[f32; 3]> {
+        let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+        if d > r + ring {
+            return None;
+        }
+        if d > r {
+            return Some(WHITE);
+        }
+        let to_bar = ((x - cx).powi(2) + (y - y.clamp(bar_top, bar_bottom)).powi(2)).sqrt();
+        let to_dot = ((x - cx).powi(2) + (y - dot_y).powi(2)).sqrt();
+        Some(if to_bar <= bar / 2.0 || to_dot <= dot_r { WHITE } else { BLUE })
+    };
+    // Antialiased: each pixel averages a grid of samples.
+    const SS: u32 = 4;
     for y in 0..h {
         for x in 0..w {
-            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
-            // Antialiased edges: coverage over the last pixel of each circle.
-            let dot = (r - d + 0.5).clamp(0.0, 1.0);
-            let outer = (r + ring - d + 0.5).clamp(0.0, 1.0);
-            if outer <= 0.0 {
+            let (mut sum, mut hits) = ([0.0f32; 3], 0u32);
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    if let Some(c) = sample(px, py) {
+                        (0..3).for_each(|i| sum[i] += c[i]);
+                        hits += 1;
+                    }
+                }
+            }
+            if hits == 0 {
                 continue;
             }
+            let a = hits as f32 / (SS * SS) as f32;
             let i = ((y * w + x) * 4) as usize;
             let px = &mut rgba[i..i + 4];
-            // White ring under the blue dot, both blended over the icon.
-            for (color, a) in [([255u8, 255, 255], outer), ([0x1E, 0x88, 0xE5], dot)] {
-                if a <= 0.0 {
-                    continue;
-                }
-                let base = px[3] as f32 / 255.0;
-                let out_a = a + base * (1.0 - a);
-                for c in 0..3 {
-                    let v = (color[c] as f32 * a + px[c] as f32 * base * (1.0 - a)) / out_a;
-                    px[c] = v.round() as u8;
-                }
-                px[3] = (out_a * 255.0).round() as u8;
+            // Badge blended over the icon.
+            let base = px[3] as f32 / 255.0;
+            let out_a = a + base * (1.0 - a);
+            for c in 0..3 {
+                let v = (sum[c] / hits as f32 * a + px[c] as f32 * base * (1.0 - a)) / out_a;
+                px[c] = v.round() as u8;
             }
+            px[3] = (out_a * 255.0).round() as u8;
         }
     }
     tauri::image::Image::new_owned(rgba, w, h)
